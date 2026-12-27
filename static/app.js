@@ -1,545 +1,394 @@
 // ── 상수 ──────────────────────────────────────────
-const NUM_MAX   = { loto6: 43, loto7: 37, miniloto: 31 };
-const PICK_CNT  = { loto6: 6,  loto7: 7,  miniloto: 5  };
-const FIXED_MAX = { loto6: 5,  loto7: 6,  miniloto: 4  };
-const HIST_KEY  = 'lotteryHistory';
+const LOTTO = {
+  loto6:    { name: 'ロト6',    max: 43, pick: 6 },
+  loto7:    { name: 'ロト7',    max: 37, pick: 7 },
+  miniloto: { name: 'ミニロト', max: 31, pick: 5 },
+};
+const MODES = [
+  ['random',    '랜덤',        '아무 조건 없이 뽑아요'],
+  ['frequency', '자주 나온 번호', '지금까지 많이 나온 번호를 더 잘 뽑아요'],
+  ['saju',      '오행',        '오늘 일진에 맞는 번호대를 우선해요'],
+  ['lucky',     '행운 번호',    '최근 3회 당첨 번호 중 하나를 섞어요'],
+  ['oddeven',   '홀짝 비율',    '가장 흔했던 홀짝 비율에 맞춰요'],
+  ['exclude1',  '1번 걸러내기', '먼저 한 번 뽑은 번호를 빼고 다시 뽑아요'],
+  ['exclude2',  '2번 걸러내기', '먼저 두 번 뽑은 번호를 빼고 다시 뽑아요'],
+];
+const HIST_KEY = 'lotteryHistory';   // 기존 저장 이력과 호환
+const PREF_KEY = 'lotteryPrefs';
+
+const $  = id => document.getElementById(id);
+const $$ = sel => document.querySelectorAll(sel);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
 // ── 상태 ──────────────────────────────────────────
-let genType    = 'loto6';
-let genCount   = 1;
-let genModes   = new Set(['random']);
-let resType    = 'loto6';
-let histType   = 'loto6';
-let currentPage  = 1;
-let totalPages   = null;
+function readStore(key) {
+  try { return JSON.parse(localStorage.getItem(key)) || {}; } catch { return {}; }
+}
+function writeStore(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; }
+}
+const prefs = readStore(PREF_KEY);
+let type  = LOTTO[prefs.type] ? prefs.type : 'loto6';
+let count = [1, 3, 5, 10].includes(prefs.count) ? prefs.count : 1;
+let modes = new Set((Array.isArray(prefs.modes) ? prefs.modes : []).filter(m => MODES.some(x => x[0] === m)));
+if (!modes.size) modes.add('random');
+let tab = 'generate';
+const fixed = new Set();
+const mine  = new Set();
+const drawCache = {};
+const winCache  = {};
+const savePrefs = () => writeStore(PREF_KEY, { type, count, modes: [...modes], listView });
 
-// ── 탭 전환 ──────────────────────────────────────
-document.querySelectorAll('.tab').forEach(tab => {
-  tab.addEventListener('click', () => {
-    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-    tab.classList.add('active');
-    document.getElementById(tab.dataset.tab).classList.add('active');
-    if (tab.dataset.tab === 'history') renderHistory();
-  });
-});
+// ── 공통 ──────────────────────────────────────────
+let toastTimer;
+function toast(text, undo) {
+  const el = $('toast'), btn = el.querySelector('button');
+  el.querySelector('span').textContent = text;
+  btn.hidden = !undo;
+  btn.onclick = () => { el.classList.remove('show'); undo(); };
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), undo ? 6000 : 2500);
+}
+const loading = text => `<div class="message"><span class="spinner"></span>${text}</div>`;
+const ball = (n, cls = '') => `<span class="ball ${cls}">${Number(n)}</span>`;
+const bonusBalls = list => `<span class="bonus-set" role="group" aria-label="보너스 번호"><span class="plus">+</span>${list.map(n => ball(n, 'bonus')).join('')}</span>`;
+const press = (btn, on) => btn.setAttribute('aria-pressed', on);
 
-// ── 로또 종류 (추천 탭) ───────────────────────────
-document.querySelectorAll('.type-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.type-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    genType = btn.dataset.type;
-    updateFixedInputs();
-  });
-});
+async function api(url, options) {
+  const res = await fetch(url, options);
+  if (!res.ok) throw new Error(`서버 오류 ${res.status}`);
+  return res.json();
+}
 
-// ── 세트 수 ───────────────────────────────────────
-document.querySelectorAll('.count-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.count-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    genCount = parseInt(btn.dataset.count);
-  });
-});
+function today() {
+  const d = new Date();
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, '0')).join('-');
+}
 
-// ── 추천 방식 (랜덤 단독 / 나머지 복수) ──────────
-document.querySelectorAll('.mode-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const mode = btn.dataset.mode;
-    if (mode === 'random') {
-      genModes.clear();
-      genModes.add('random');
-      document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-    } else {
-      if (genModes.has('random')) {
-        genModes.delete('random');
-        document.querySelector('.mode-btn[data-mode="random"]').classList.remove('active');
-      }
-      if (genModes.has(mode)) {
-        if (genModes.size > 1) {
-          genModes.delete(mode);
-          btn.classList.remove('active');
-        }
-      } else {
-        genModes.add(mode);
-        btn.classList.add('active');
-      }
-    }
-  });
-});
+// 서버가 실시간 조회에 실패하면 오래된 샘플로 회차를 계산하므로, 지난 날짜의 회차는 쓰지 않는다
+function validDraw(draw) {
+  if (!draw || !draw.round || !draw.draw_date) return null;
+  const age = (new Date(today()) - new Date(draw.draw_date)) / 86400000;
+  return age <= 3 ? draw : null;
+}
 
-// ── 당첨 번호 종류 ────────────────────────────────
-document.querySelectorAll('.rtype-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.rtype-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    resType = btn.dataset.type;
-    currentPage = 1;
-    totalPages  = null;
-    document.getElementById('results-result').innerHTML = '';
-    document.getElementById('pagination').innerHTML = '';
-    document.getElementById('source-badge').innerHTML = '';
-  });
-});
-
-// ── 이력 로또 종류 ────────────────────────────────
-document.querySelectorAll('.htype-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.htype-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    histType = btn.dataset.type;
-    updateHistInputs();
-    renderHistory();
-  });
-});
-
-// ── 고정 번호 입력 (동적) ─────────────────────────
-function updateFixedInputs() {
-  const maxFixed  = FIXED_MAX[genType];
-  const numMax    = NUM_MAX[genType];
-  const container = document.getElementById('fixed-inputs-container');
-  const hint      = document.getElementById('fixed-hint');
-  hint.textContent = `(최대 ${maxFixed}개, 선택)`;
-  container.innerHTML = '';
-  for (let i = 0; i < maxFixed; i++) {
-    const inp = document.createElement('input');
-    inp.className   = 'fixed-input';
-    inp.type        = 'number';
-    inp.min         = 1;
-    inp.max         = numMax;
-    inp.placeholder = `1~${numMax}`;
-    container.appendChild(inp);
+async function loadDraw(t) {
+  if (!drawCache[t]) {
+    try { drawCache[t] = validDraw((await api(`/api/draw/${t}`)).draw); } catch { /* 아래에서 안내 */ }
   }
-}
-updateFixedInputs();
-
-// ── 이력 번호 입력 (동적) ─────────────────────────
-function updateHistInputs() {
-  const pick      = PICK_CNT[histType];
-  const numMax    = NUM_MAX[histType];
-  const container = document.getElementById('hist-num-inputs-container');
-  const hint      = document.getElementById('hist-num-hint');
-  hint.textContent = `(${pick}개 입력)`;
-  container.innerHTML = '';
-  for (let i = 0; i < pick; i++) {
-    const inp = document.createElement('input');
-    inp.className   = 'fixed-input';
-    inp.type        = 'number';
-    inp.min         = 1;
-    inp.max         = numMax;
-    inp.placeholder = `1~${numMax}`;
-    container.appendChild(inp);
-  }
-}
-updateHistInputs();
-
-// ── 헬퍼 ─────────────────────────────────────────
-function ball(n, cls) {
-  return `<div class="ball ${cls}">${n}</div>`;
+  return drawCache[t] || null;
 }
 
-function modeLabel(mode) {
-  const map = { random: '🎲 랜덤', frequency: '📊 빈도', saju: '☯️ 오행', lucky: '🍀 행운', oddeven: '⚖️ 홀짝', exclude1: '🚫 1회 제외', exclude2: '🚫🚫 2회 제외' };
-  return mode.split('+').map(m => map[m] || m).join(' + ');
+async function showDraw() {
+  const t = type;
+  $('draw-line').textContent = '다음 추첨 확인 중…';
+  $('hist-round-input').value = '';
+  const draw = await loadDraw(t);
+  if (t !== type) return;
+  $('draw-line').innerHTML = draw
+    ? `다음 추첨 <b>${esc(draw.draw_date.slice(5).replace('-', '/'))} (${esc(draw.weekday)})</b> · 제${esc(draw.round)}회`
+    : '다음 추첨 정보를 불러오지 못했어요';
+  if (draw && !$('hist-round-input').value) $('hist-round-input').value = draw.round;
+  updateMine();
 }
 
-function renderDrawInfo(draw) {
-  if (!draw || !draw.round) return '';
-  const dateStr = draw.draw_date
-    ? `${draw.draw_date}${draw.weekday ? ` (${draw.weekday})` : ''}`
-    : '미정';
-  return `
-    <div class="draw-info">
-      <div class="draw-info-item">
-        <span class="draw-info-label">응모 회차</span>
-        <span class="draw-info-value">제 ${draw.round} 회</span>
-      </div>
-      <div class="draw-info-item">
-        <span class="draw-info-label">추첨 · 당첨 발표일</span>
-        <span class="draw-info-value">${dateStr}</span>
-      </div>
-    </div>`;
-}
-
-function renderSets(sets, draw) {
-  const round = draw && draw.round ? draw.round : null;
-  return sets.map((s, i) => `
-    <div class="result-set">
-      <div class="set-header">
-        <span class="set-label">#${i + 1}</span>
-        <span class="mode-tag">${modeLabel(s.mode || 'random')}</span>
-      </div>
-      <div class="numbers">
-        ${s.numbers.map(n => ball(n, 'main')).join('')}
-      </div>
-      <div class="set-actions">
-        <button class="use-btn" data-idx="${i}" ${round ? '' : 'disabled title="회차 정보를 불러올 수 없어 저장할 수 없습니다"'}>⭐ 이 번호 사용</button>
-      </div>
-      ${s.reason && s.reason.length ? `
-        <div class="reason">
-          ${s.reason.map(r => `<span class="reason-item">• ${r}</span>`).join('')}
-        </div>
-      ` : ''}
-    </div>
-  `).join('');
-}
-
-// 추천 세트의 "이 번호 사용" 버튼 → 이력(localStorage)에 저장
-function saveRecommendedSet(ltype, round, numbers) {
-  if (!round || isNaN(round)) return 'noround';
-  const nums = [...new Set(numbers)].sort((a, b) => a - b);
-  const data = loadHistory();
-  if (!data[ltype]) data[ltype] = [];
-  const dup = data[ltype].find(e =>
-    e.round === round &&
-    e.numbers.length === nums.length &&
-    e.numbers.every((v, i) => v === nums[i]));
-  if (dup) return 'dup';
-  const today = new Date().toISOString().slice(0, 10);
-  data[ltype].push({ round, numbers: nums, saved: today });
-  saveHistory(data);
-  delete winCache[ltype];   // 다음 이력 렌더 시 당첨 번호 재조회
-  return 'ok';
-}
-
-function attachUseButtons(sets, draw) {
-  document.querySelectorAll('#generate-result .use-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const set    = sets[parseInt(btn.dataset.idx)];
-      const result = saveRecommendedSet(genType, draw && draw.round, set.numbers);
-      if (result === 'ok') {
-        btn.textContent = '✅ 이력에 저장됨';
-        btn.disabled = true;
-        btn.classList.add('saved');
-      } else if (result === 'dup') {
-        btn.textContent = '이미 저장된 번호';
-        btn.disabled = true;
-        btn.classList.add('saved');
-      }
-    });
+// ── 숫자판 ────────────────────────────────────────
+function buildGrid(el, set, limit, onChange) {
+  el.innerHTML = Array.from({ length: LOTTO[type].max }, (_, i) =>
+    `<button class="num-btn" data-n="${i + 1}">${i + 1}</button>`).join('');
+  const paint = () => el.querySelectorAll('.num-btn').forEach(b => {
+    const on = set.has(+b.dataset.n);
+    press(b, on);
+    b.disabled = !on && set.size >= limit;
   });
-}
-
-function renderResults(rows) {
-  return rows.map(r => `
-    <div class="result-row">
-      <div class="result-header">
-        <span class="round-badge">제 ${r.round} 회</span>
-        <span class="result-date">${r.date}</span>
-      </div>
-      <div class="numbers">
-        ${r.numbers.map(n => ball(n, 'main')).join('')}
-        <span class="divider">|</span>
-        ${r.bonus.map(n => ball(n, 'bonus')).join('')}
-      </div>
-    </div>
-  `).join('');
-}
-
-function renderPagination(page, total_pages, total) {
-  if (!total_pages || total_pages <= 1) {
-    document.getElementById('pagination').innerHTML = '';
-    return;
-  }
-  const start = Math.max(1, page - 2);
-  const end   = Math.min(total_pages, page + 2);
-  let pages   = '';
-  if (start > 1) pages += `<button class="page-btn" data-page="1">1</button>`;
-  if (start > 2) pages += `<span class="page-ellipsis">…</span>`;
-  for (let p = start; p <= end; p++) {
-    pages += `<button class="page-btn ${p === page ? 'active' : ''}" data-page="${p}">${p}</button>`;
-  }
-  if (end < total_pages - 1) pages += `<span class="page-ellipsis">…</span>`;
-  if (end < total_pages)     pages += `<button class="page-btn" data-page="${total_pages}">${total_pages}</button>`;
-
-  const totalInfo = total
-    ? `<span class="page-info">총 ${total.toLocaleString()}회 · ${page}/${total_pages} 페이지</span>`
-    : `<span class="page-info">${page} 페이지</span>`;
-
-  document.getElementById('pagination').innerHTML = `
-    <div class="pagination">
-      ${totalInfo}
-      <div class="page-btns">
-        <button class="page-btn nav" data-page="${page - 1}" ${page <= 1 ? 'disabled' : ''}>‹</button>
-        ${pages}
-        <button class="page-btn nav" data-page="${page + 1}" ${page >= total_pages ? 'disabled' : ''}>›</button>
-      </div>
-    </div>
-  `;
-  document.querySelectorAll('.page-btn:not([disabled])').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const p = parseInt(btn.dataset.page);
-      if (p >= 1 && (!total_pages || p <= total_pages)) fetchResults(p);
-    });
-  });
-}
-
-function sourceBadge(source, total) {
-  const map = {
-    live:   ['badge-live',   '🟢 실시간'],
-    cache:  ['badge-cache',  '🔵 캐시'],
-    sample: ['badge-sample', '🟡 샘플'],
+  el.onclick = e => {
+    const b = e.target.closest('.num-btn');
+    if (!b) return;
+    const n = +b.dataset.n;
+    set.has(n) ? set.delete(n) : set.add(n);
+    paint(); onChange();
   };
-  const [cls, label] = map[source] || ['badge-sample', source];
-  const totalStr = total ? ` · ${total.toLocaleString()}회 이력` : '';
-  document.getElementById('source-badge').innerHTML =
-    `<span class="badge ${cls}">${label}${totalStr}</span>`;
+  paint(); onChange();
+}
+const sorted = set => [...set].sort((a, b) => a - b);
+
+function updateFixed() {
+  $('fixed-summary').textContent = fixed.size ? sorted(fixed).join(', ') : '없음';
+  $('fixed-clear').hidden = !fixed.size;
+}
+function updateMine() {
+  const need = LOTTO[type].pick;
+  $('hist-hint').textContent = `번호 ${need}개를 골라 주세요 (${mine.size}/${need})`;
+  $('save-hist-btn').disabled = mine.size !== need || !(+$('hist-round-input').value >= 1);
+}
+function buildGrids() {
+  const max = LOTTO[type].pick - 1;
+  $('fixed-hint').textContent = `최대 ${max}개까지 고를 수 있어요. 고른 번호는 모든 세트에 들어가요.`;
+  buildGrid($('fixed-grid'), fixed, max, updateFixed);
+  buildGrid($('hist-grid'), mine, LOTTO[type].pick, updateMine);
+}
+$('fixed-clear').onclick = () => { fixed.clear(); buildGrids(); };
+$('hist-round-input').oninput = updateMine;
+
+// ── 종류 · 탭 · 세트 수 ───────────────────────────
+function paintType() { $$('.type-btn').forEach(b => press(b, b.dataset.type === type)); }
+$$('.type-btn').forEach(btn => btn.onclick = () => {
+  if (btn.dataset.type === type) return;
+  type = btn.dataset.type;
+  fixed.clear(); mine.clear();
+  $('generate-result').innerHTML = '';
+  savePrefs(); paintType(); buildGrids(); showDraw(); openTab(tab);
+});
+
+function openTab(name) {
+  tab = name;
+  $$('.view').forEach(v => { v.hidden = v.id !== name; });
+  $$('.tab').forEach(b => b.dataset.tab === name ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  if (name === 'results') fetchResults(1);
+  if (name === 'history') renderHistory();
+}
+$$('.tab').forEach(btn => btn.onclick = () => { openTab(btn.dataset.tab); window.scrollTo(0, 0); });
+
+function paintCount() {
+  $$('.count-btn').forEach(b => press(b, +b.dataset.count === count));
+  $('generate-btn').textContent = `${count}세트 뽑기`;
+}
+$$('.count-btn').forEach(btn => btn.onclick = () => { count = +btn.dataset.count; savePrefs(); paintCount(); });
+
+// ── 뽑는 방식 ─────────────────────────────────────
+$('mode-list').innerHTML = MODES.map(([id, name, desc]) =>
+  `<button class="mode-btn" data-mode="${id}"><i aria-hidden="true">✓</i><span><b>${name}</b><small>${desc}</small></span></button>`).join('');
+function paintModes() {
+  $$('.mode-btn').forEach(b => press(b, modes.has(b.dataset.mode)));
+  $('mode-summary').textContent = MODES.filter(m => modes.has(m[0])).map(m => m[1]).join(' + ');
+}
+$$('.mode-btn').forEach(btn => btn.onclick = () => {
+  const m = btn.dataset.mode;
+  if (m === 'random') modes = new Set(['random']);
+  else if (modes.has(m)) modes.delete(m);
+  else {
+    modes.delete('random');
+    if (m === 'exclude1') modes.delete('exclude2');   // 둘은 동시에 적용되지 않음
+    if (m === 'exclude2') modes.delete('exclude1');
+    modes.add(m);
+  }
+  if (!modes.size) modes.add('random');
+  savePrefs(); paintModes();
+});
+
+// ── 번호 뽑기 ─────────────────────────────────────
+function saveSet(t, round, numbers) {
+  const data = readStore(HIST_KEY);
+  const list = data[t] || (data[t] = []);
+  const nums = [...numbers].sort((a, b) => a - b);
+  if (list.some(e => +e.round === +round && e.numbers.join() === nums.join())) return 'dup';
+  list.push({ round: +round, numbers: nums, saved: today() });
+  return writeStore(HIST_KEY, data) ? 'ok' : 'fail';
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast('번호를 복사했어요'); }
+  catch { toast('복사하지 못했어요. 번호를 길게 눌러 복사해 주세요'); }
 }
 
-// ── 번호 생성 ─────────────────────────────────────
-document.getElementById('generate-btn').addEventListener('click', async () => {
-  const el  = document.getElementById('generate-result');
-  const btn = document.getElementById('generate-btn');
-
-  const fixed = [];
-  document.querySelectorAll('#fixed-inputs-container .fixed-input').forEach(inp => {
-    const v = parseInt(inp.value);
-    if (!isNaN(v) && v >= 1) fixed.push(v);
-  });
-
+$('generate-btn').onclick = async () => {
+  const el = $('generate-result'), btn = $('generate-btn'), t = type;
   btn.disabled = true;
-  el.innerHTML = `<div class="loading"><span class="spinner"></span> 생성 중...</div>`;
-
+  el.innerHTML = loading('번호를 뽑고 있어요');
+  el.scrollIntoView({ block: 'start' });
   try {
-    const res = await fetch(`/api/generate/${genType}/${genCount}`, {
+    const data = await api(`/api/generate/${t}/${count}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modes: [...genModes], fixed }),
+      body: JSON.stringify({ modes: [...modes], fixed: sorted(fixed) }),
     });
-    const data = await res.json();
-    el.innerHTML = renderDrawInfo(data.draw) + renderSets(data.results, data.draw);
-    attachUseButtons(data.results, data.draw);
-  } catch (e) {
-    el.innerHTML = `<div class="error">생성 실패: ${e.message}</div>`;
+    if (t !== type) return;
+    renderSets(el, t, data.results, validDraw(data.draw));
+    el.scrollIntoView({ block: 'start' });
+  } catch {
+    if (t === type) el.innerHTML = '<div class="message"><b>번호를 뽑지 못했어요</b>인터넷 연결을 확인하고 다시 눌러 주세요.</div>';
   } finally {
     btn.disabled = false;
   }
-});
+};
 
-// ── 당첨 번호 조회 ────────────────────────────────
-async function fetchResults(page = 1) {
-  const el       = document.getElementById('results-result');
-  const fetchBtn = document.getElementById('fetch-btn');
-  fetchBtn.disabled = true;
-  el.innerHTML = `<div class="loading"><span class="spinner"></span> 데이터 가져오는 중...</div>`;
+function renderSets(el, t, sets, draw) {
+  el.innerHTML = `
+    <div class="result-head">
+      <h2>${LOTTO[t].name} 추천 번호</h2>
+      ${draw && sets.length > 1 ? '<button class="act-btn" data-all>모두 저장</button>' : ''}
+    </div>
+    ${draw ? '' : '<p class="warn">회차 정보를 불러오지 못해 지금은 저장할 수 없어요. 복사는 할 수 있어요.</p>'}
+    ${sets.map((s, i) => `
+      <article class="panel">
+        <div class="balls">${s.numbers.map(n => ball(n)).join('')}</div>
+        <div class="actions" ${draw ? '' : 'style="grid-template-columns:1fr"'}>
+          ${draw ? `<button class="act-btn" data-save="${i}">저장</button>` : ''}
+          <button class="act-btn" data-copy="${i}">복사</button>
+        </div>
+        ${s.reason?.length ? `<details class="why"><summary>왜 이 번호인가요?</summary><ul>${s.reason.map(r => `<li>${esc(r)}</li>`).join('')}</ul></details>` : ''}
+      </article>`).join('')}`;
 
+  const save = b => {
+    const r = saveSet(t, draw.round, sets[+b.dataset.save].numbers);
+    if (r === 'fail') return false;
+    b.textContent = '저장됨'; b.disabled = true;
+    return true;
+  };
+  const report = ok => toast(ok ? '‘내 번호’에 저장했어요' : '이 브라우저에는 저장할 수 없어요');
+  el.querySelectorAll('[data-save]').forEach(b => b.onclick = () => report(save(b)));
+  el.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => copyText(sets[+b.dataset.copy].numbers.join(', ')));
+  const all = el.querySelector('[data-all]');
+  if (all) all.onclick = () => {
+    const ok = [...el.querySelectorAll('[data-save]:not(:disabled)')].every(save);
+    if (ok) { all.textContent = '모두 저장됨'; all.disabled = true; }
+    report(ok);
+  };
+}
+
+// ── 당첨 번호 ─────────────────────────────────────
+let resultsReq = 0;
+let winRows = [], winPage = 0, winMore = false, winSample = false;
+let listView = prefs.listView !== false;   // true: 일람표, false: 크게 보기
+
+function paintResults() {
+  $$('.view-btn').forEach(b => press(b, (b.dataset.view === 'list') === listView));
+  if (!winRows.length) return;
+  const warn = winSample
+    ? '<p class="warn">실시간 조회에 실패해 예시 데이터를 보여 드려요. 실제 당첨 확인에는 쓰지 마세요.</p>' : '';
+  const { pick } = LOTTO[type];
+  const body = listView ? `
+    <table class="win-table">
+      <thead><tr><th scope="col">회차</th><th scope="col">추첨일</th><th scope="col" colspan="${pick}">당첨 번호</th><th scope="col" colspan="${winRows[0].bonus.length || 1}">보너스</th></tr></thead>
+      <tbody>${winRows.map(r => `<tr><th scope="row">${esc(r.round)}</th><td class="date">${esc(String(r.date).replace(/^20(\d\d)-(\d\d)-(\d\d)$/, '$1.$2.$3'))}</td>${
+        r.numbers.map(n => `<td>${Number(n)}</td>`).join('')}${r.bonus.map(n => `<td class="b">${Number(n)}</td>`).join('')}</tr>`).join('')}</tbody>
+    </table>` : '<p class="hint">+ 뒤의 테두리 번호는 보너스 번호예요.</p>' + winRows.map(r => `
+      <article class="panel">
+        <div class="row-head"><b>제${esc(r.round)}회</b><span>${esc(r.date)}</span></div>
+        <div class="balls">${r.numbers.map(n => ball(n)).join('')}${bonusBalls(r.bonus)}</div>
+      </article>`).join('');
+  $('results-result').innerHTML = warn + body;
+  $('more-btn').hidden = !winMore;
+}
+$$('.view-btn').forEach(b => b.onclick = () => { listView = b.dataset.view === 'list'; savePrefs(); paintResults(); });
+
+async function fetchResults(page) {
+  const el = $('results-result'), more = $('more-btn'), req = ++resultsReq;
+  if (page === 1) {
+    winRows = []; more.hidden = true;
+    paintResults();
+    el.innerHTML = loading('당첨 번호를 불러오고 있어요');
+  }
+  more.disabled = true; more.textContent = page > 1 ? '불러오는 중…' : '이전 회차 더 보기';
   try {
-    const res  = await fetch(`/api/results/${resType}?page=${page}&per_page=50`);
-    const data = await res.json();
-    currentPage = page;
-    totalPages  = data.total_pages;
-
-    if (!data.results?.length) {
-      el.innerHTML = `<div class="error">데이터를 가져올 수 없습니다.</div>`;
-      return;
+    const data = await api(`/api/results/${type}?page=${page}&per_page=50`);
+    if (req !== resultsReq) return;
+    // 뒤쪽 페이지가 실패하면 서버가 예시 데이터를 주므로 목록에 섞지 않는다
+    if (!data.results?.length || (page > 1 && data.source === 'sample')) throw new Error('empty');
+    const seen = new Set(winRows.map(r => String(r.round)));
+    winRows = winRows.concat(data.results.filter(r => !seen.has(String(r.round))));
+    winPage = page; winMore = data.total_pages > page; winSample = data.source === 'sample';
+    paintResults();
+  } catch {
+    if (req !== resultsReq) return;
+    if (page > 1) toast('이전 회차를 불러오지 못했어요');
+    else {
+      el.innerHTML = '<div class="message"><b>당첨 번호를 불러오지 못했어요</b><button class="act-btn">다시 시도</button></div>';
+      el.querySelector('button').onclick = () => fetchResults(1);
     }
-    sourceBadge(data.source, data.total);
-    el.innerHTML = renderResults(data.results);
-    renderPagination(currentPage, data.total_pages, data.total);
-  } catch (e) {
-    el.innerHTML = `<div class="error">오류: ${e.message}</div>`;
   } finally {
-    fetchBtn.disabled = false;
+    if (req === resultsReq) { more.disabled = false; more.textContent = '이전 회차 더 보기'; }
   }
 }
+$('more-btn').onclick = () => fetchResults(winPage + 1);
 
-document.getElementById('fetch-btn').addEventListener('click', () => fetchResults(currentPage));
-
-// ── 이력 기록 ─────────────────────────────────────
-const winCache = {};  // { ltype: { "round": { numbers, bonus } } }
-
-function loadHistory() {
-  try { return JSON.parse(localStorage.getItem(HIST_KEY) || '{}'); }
-  catch { return {}; }
-}
-
-function saveHistory(data) {
-  localStorage.setItem(HIST_KEY, JSON.stringify(data));
-}
-
-async function fetchWinData(ltype) {
-  if (winCache[ltype]) return winCache[ltype];
+// ── 내 번호 ───────────────────────────────────────
+async function fetchWinData(t) {
+  if (winCache[t]) return winCache[t];
   const map = {};
   for (let page = 1; page <= 2; page++) {
     try {
-      const res  = await fetch(`/api/results/${ltype}?page=${page}&per_page=50`);
-      const data = await res.json();
-      if (!data.results?.length) break;
-      data.results.forEach(r => {
-        map[String(r.round)] = { numbers: r.numbers, bonus: r.bonus || [] };
-      });
+      const data = await api(`/api/results/${t}?page=${page}&per_page=50`);
+      if (data.source === 'sample') break;          // 예시 데이터로 당첨 판정하지 않음
+      data.results.forEach(r => { map[String(r.round)] = { numbers: r.numbers, bonus: r.bonus || [] }; });
       if (data.results.length < 50) break;
     } catch { break; }
   }
-  winCache[ltype] = map;
+  if (Object.keys(map).length) {
+    winCache[t] = map;
+    setTimeout(() => delete winCache[t], 5 * 60000); // 새 추첨 결과가 반영되도록
+  }
   return map;
 }
 
 // 일본 로또 등수 판정
-function prizeLabel(ltype, matchCount, bonusMatchCount) {
-  if (ltype === 'loto6') {
-    if (matchCount === 6)                         return '🏆 1등';
-    if (matchCount === 5 && bonusMatchCount >= 1) return '🥈 2등';
-    if (matchCount === 5)                         return '🥉 3등';
-    if (matchCount === 4)                         return '4등';
-    if (matchCount === 3)                         return '5등';
-  } else if (ltype === 'loto7') {
-    if (matchCount === 7)                         return '🏆 1등';
-    if (matchCount === 6 && bonusMatchCount >= 2) return '🥈 2등';
-    if (matchCount === 6 && bonusMatchCount >= 1) return '🥉 3등';
-    if (matchCount === 6)                         return '4등';
-    if (matchCount === 5 && bonusMatchCount >= 1) return '5등';
-    if (matchCount === 5)                         return '6등';
-    if (matchCount === 4)                         return '7등';
-  } else if (ltype === 'miniloto') {
-    if (matchCount === 5)                         return '🏆 1등';
-    if (matchCount === 4 && bonusMatchCount >= 1) return '🥈 2등';
-    if (matchCount === 4)                         return '🥉 3등';
-    if (matchCount === 3)                         return '4등';
-    if (matchCount === 2)                         return '5등';
+function prizeRank(t, hit, bonus) {
+  if (t === 'loto6') return hit === 6 ? 1 : hit === 5 ? (bonus ? 2 : 3) : hit === 4 ? 4 : hit === 3 ? 5 : 0;
+  if (t === 'loto7') {
+    // 1등 7개 / 2등 6개+보너스 / 3등 6개 / 4등 5개 / 5등 4개 / 6등 3개+보너스
+    return hit === 7 ? 1 : hit === 6 ? (bonus ? 2 : 3) : hit === 5 ? 4 : hit === 4 ? 5 : hit === 3 && bonus ? 6 : 0;
   }
-  return null;
+  return hit === 5 ? 1 : hit === 4 ? (bonus ? 2 : 3) : hit === 3 ? 4 : 0;
 }
 
 async function renderHistory() {
-  const data    = loadHistory();
-  const entries = (data[histType] || []).slice().reverse();
-  const el      = document.getElementById('history-list');
-  const typeLabel = { loto6: 'ロト6', loto7: 'ロト7', miniloto: 'ミニロト' };
-
-  if (!entries.length) {
-    el.innerHTML = '<div class="empty-state">저장된 이력이 없습니다.<br><span style="font-size:0.82rem;color:#4a5568">회차 번호와 구매한 번호를 입력하면 당첨 여부를 확인할 수 있습니다.</span></div>';
+  const t = type, el = $('history-list');
+  const list = readStore(HIST_KEY)[t] || [];
+  if (!list.length) {
+    el.innerHTML = `<div class="message"><b>저장한 ${LOTTO[t].name} 번호가 없어요</b>번호를 뽑아 저장하면 추첨 뒤 당첨 여부를 알려 드려요.<br><button class="act-btn">번호 뽑으러 가기</button></div>`;
+    el.querySelector('button').onclick = () => openTab('generate');
     return;
   }
+  if (!winCache[t]) el.innerHTML = loading('당첨 여부를 확인하고 있어요');
+  const wins = await fetchWinData(t);
+  if (t !== type) return;
+  const latest = Math.max(0, ...Object.keys(wins).map(Number));
+  const items = readStore(HIST_KEY)[t] || [];
 
-  el.innerHTML = `<div class="loading"><span class="spinner"></span> 당첨 번호 확인 중...</div>`;
-  const winData = await fetchWinData(histType);
-
-  el.innerHTML = entries.map((entry, dispIdx) => {
-    const actualIdx = (data[histType].length - 1) - dispIdx;
-    const winRound  = winData[String(entry.round)];
-
-    if (!winRound) {
-      return `
-        <div class="history-row">
-          <div class="history-header">
-            <div class="history-meta">
-              <span class="round-badge">제 ${entry.round} 회</span>
-              <span class="ltype-tag">${typeLabel[histType]}</span>
-              <span class="result-date">${entry.saved}</span>
-              <span class="match-badge match-unknown">미확인</span>
-            </div>
-            <button class="delete-btn" data-idx="${actualIdx}">✕</button>
-          </div>
-          <div class="hist-num-row">
-            <span class="row-label">내 번호</span>
-            <div class="numbers">${entry.numbers.map(n => ball(n, 'main')).join('')}</div>
-          </div>
-          <div class="hist-num-row">
-            <span class="row-label">당첨</span>
-            <span class="win-pending">최근 100회차 이내 데이터가 없습니다</span>
-          </div>
-        </div>`;
+  el.innerHTML = items.map((e, i) => ({ e, i })).reverse().map(({ e, i }) => {
+    const win = wins[String(e.round)];
+    let status, cls = '', balls = e.numbers.map(n => ball(n)).join(''), extra = '';
+    if (win) {
+      const hit = e.numbers.filter(n => win.numbers.includes(n)).length;
+      const bonus = e.numbers.filter(n => win.bonus.includes(n)).length;
+      const rank = prizeRank(t, hit, bonus);
+      status = rank ? `${rank}등 당첨 · ${hit}개 일치` : `낙첨 · ${hit}개 일치`;
+      cls = rank ? 'win' : '';
+      balls = e.numbers.map(n => ball(n, win.numbers.includes(n) ? 'hit' : win.bonus.includes(n) ? 'bonus' : 'miss')).join('');
+      extra = `<p class="balls-label">당첨 번호</p><div class="balls">${win.numbers.map(n => ball(n, e.numbers.includes(n) ? 'hit' : '')).join('')}
+        ${bonusBalls(win.bonus)}</div>`;
+    } else {
+      status = !latest ? '당첨 번호를 불러오지 못했어요' : e.round > latest ? '추첨 대기 중' : '최근 100회 이전이라 확인할 수 없어요';
     }
-
-    const winSet   = new Set(winRound.numbers);
-    const bonusSet = new Set(winRound.bonus);
-    const matchCount      = entry.numbers.filter(n => winSet.has(n)).length;
-    const bonusMatchCount = entry.numbers.filter(n => bonusSet.has(n)).length;
-    const prize = prizeLabel(histType, matchCount, bonusMatchCount);
-
-    const badgeCls  = matchCount >= 5 ? 'match-high' : matchCount >= 3 ? 'match-mid' : 'match-low';
-    const badgeHtml = prize
-      ? `<span class="prize-badge">${prize}</span><span class="match-badge ${badgeCls}">${matchCount}개 일치</span>`
-      : `<span class="match-badge ${badgeCls}">${matchCount}개 일치</span>`;
-
-    return `
-      <div class="history-row">
-        <div class="history-header">
-          <div class="history-meta">
-            <span class="round-badge">제 ${entry.round} 회</span>
-            <span class="ltype-tag">${typeLabel[histType]}</span>
-            <span class="result-date">${entry.saved}</span>
-            ${badgeHtml}
-          </div>
-          <button class="delete-btn" data-idx="${actualIdx}">✕</button>
-        </div>
-        <div class="hist-num-row">
-          <span class="row-label">내 번호</span>
-          <div class="numbers">
-            ${entry.numbers.map(n => ball(n, winSet.has(n) ? 'main matched' : 'main')).join('')}
-          </div>
-        </div>
-        <div class="hist-num-row">
-          <span class="row-label">당첨 번호</span>
-          <div class="numbers">
-            ${winRound.numbers.map(n => ball(n, entry.numbers.includes(n) ? 'winning matched' : 'winning')).join('')}
-            ${winRound.bonus?.length
-              ? `<span class="divider">|</span>${winRound.bonus.map(n => ball(n, 'bonus')).join('')}`
-              : ''}
-          </div>
-        </div>
-      </div>`;
+    return `<article class="panel">
+      <div class="row-head"><b>제${esc(e.round)}회</b><button class="del-btn" data-i="${i}" aria-label="제${esc(e.round)}회 번호 삭제">삭제</button></div>
+      <div class="balls">${balls}</div>${extra}
+      <p class="status ${cls}" style="margin-top:12px">${status}</p>
+    </article>`;
   }).join('');
 
-  el.querySelectorAll('.delete-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const idx = parseInt(btn.dataset.idx);
-      const d   = loadHistory();
-      d[histType].splice(idx, 1);
-      saveHistory(d);
+  el.querySelectorAll('.del-btn').forEach(b => b.onclick = () => {
+    const data = readStore(HIST_KEY), i = +b.dataset.i;
+    const [gone] = data[t].splice(i, 1);
+    writeStore(HIST_KEY, data);
+    renderHistory();
+    toast('삭제했어요', () => {
+      const d = readStore(HIST_KEY);
+      (d[t] || (d[t] = [])).splice(i, 0, gone);
+      writeStore(HIST_KEY, d);
       renderHistory();
     });
   });
 }
 
-document.getElementById('save-hist-btn').addEventListener('click', async () => {
-  const roundInput = document.getElementById('hist-round-input');
-  const round      = parseInt(roundInput.value);
-  const numMax     = NUM_MAX[histType];
-  const msg        = document.getElementById('hist-save-msg');
-
-  if (isNaN(round) || round < 1) {
-    msg.innerHTML = '<div class="error" style="margin-top:10px">회차 번호를 입력해주세요.</div>';
-    setTimeout(() => { msg.innerHTML = ''; }, 2500);
-    return;
-  }
-
-  const inputs  = document.querySelectorAll('#hist-num-inputs-container .fixed-input');
-  const numbers = [];
-  inputs.forEach(inp => {
-    const v = parseInt(inp.value);
-    if (!isNaN(v) && v >= 1 && v <= numMax) numbers.push(v);
-  });
-  const unique = [...new Set(numbers)].sort((a, b) => a - b);
-
-  if (unique.length < 1) {
-    msg.innerHTML = '<div class="error" style="margin-top:10px">번호를 1개 이상 입력해주세요.</div>';
-    setTimeout(() => { msg.innerHTML = ''; }, 2500);
-    return;
-  }
-
-  const data = loadHistory();
-  if (!data[histType]) data[histType] = [];
-
-  if (data[histType].find(e => e.round === round)) {
-    msg.innerHTML = '<div class="error" style="margin-top:10px">이미 저장된 회차입니다.</div>';
-    setTimeout(() => { msg.innerHTML = ''; }, 2500);
-    return;
-  }
-
-  const today = new Date().toISOString().slice(0, 10);
-  data[histType].push({ round, numbers: unique, saved: today });
-  saveHistory(data);
-
-  delete winCache[histType];  // 저장 후 캐시 초기화 → 다음 렌더 시 재조회
-
-  roundInput.value = '';
-  inputs.forEach(inp => { inp.value = ''; });
-  msg.innerHTML = '<div class="save-success">✅ 저장되었습니다.</div>';
-  setTimeout(() => { msg.innerHTML = ''; }, 2500);
-
+$('save-hist-btn').onclick = () => {
+  const r = saveSet(type, +$('hist-round-input').value, sorted(mine));
+  if (r !== 'ok') return toast(r === 'dup' ? '이미 저장한 번호예요' : '이 브라우저에는 저장할 수 없어요');
+  mine.clear(); buildGrids();
+  $('add-box').open = false;
+  toast('저장했어요');
   renderHistory();
-});
+};
+
+// ── 시작 ──────────────────────────────────────────
+paintType(); paintCount(); paintModes(); buildGrids(); showDraw(); openTab('generate');
