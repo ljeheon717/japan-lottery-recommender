@@ -1,27 +1,35 @@
 """
 번호 추천 엔진
-- random   : 순수 랜덤 (단독 전용)
-- frequency: 전체 이력 빈도 가중치
+
+방식 (random은 단독, 나머지는 조합 가능)
+- random   : 순수 무작위
+- frequency: 전체 이력 출현 빈도 가중치
 - saju     : 음력 일진(천간) 오행 기반
-- lucky    : 최근 3회차 출현 번호 중 1개를 행운 번호로 보장 포함, 나머지는 무작위
-- oddeven  : 전체 이력 당첨 번호의 홀짝 비율을 분석해 가장 빈번한 비율로 구성
-- exclude1 : 무작위로 한 번 추출한 번호를 후보에서 제외한 뒤 최종 추출
-- exclude2 : 무작위 추출을 두 번 해서 나온 번호를 모두 제외한 뒤 최종 추출
-공통: 과거 당첨 조합 항상 제외, 고정 번호
+- lucky    : 최근 3회차 당첨 번호 중 1개를 섞음
+- unpopular: 많은 사람이 고르는 생일 번호대와 연속 번호를 피함 (당첨 확률은 같음)
+
+옵션
+- fixed    : 모든 세트에 포함할 번호
+- excluded : 모든 세트에서 뺄 번호
+- spread   : 세트끼리 번호가 최대한 겹치지 않게 분산
+
+공통: 과거 당첨 조합 제외
 """
 
+import math
 import random
 from collections import Counter
 from datetime import date
 from typing import Optional
 from data import get_history, get_all_history, FALLBACK_DATA
 
+MODES = ("random", "frequency", "saju", "lucky", "unpopular")
+MAX_EXCLUDED = 10            # 직접 뺄 수 있는 번호 수
+LUCKY_COMBINED_PROB = 0.35   # 다른 방식과 조합할 때 행운 번호 포함 확률
+
 # ── 오행 ──────────────────────────────────────────
 _CHEONGAN = ["갑", "을", "병", "정", "무", "기", "경", "신", "임", "계"]
 _OHANG_KO = {"木": "목(木)", "火": "화(火)", "土": "토(土)", "金": "금(金)", "水": "수(水)"}
-
-RECENT_NUM_PROB    = 0.4   # 최근 회차 번호 1개 포함 확률 (단독 모드, lucky 이외)
-LUCKY_COMBINED_PROB = 0.35  # 복수 모드 조합 시 행운 번호 포함 확률 (안 나와도 됨)
 
 
 def _ohang_groups(max_n: int) -> dict:
@@ -64,7 +72,7 @@ def _calc_freq(ltype: str, max_n: int) -> dict:
 
 
 def _recent_pool(ltype: str, max_n: int, last_n: int = 3) -> list:
-    """최근 last_n 회차 당첨 번호 풀 (중복 포함 — lucky 가중치용)"""
+    """최근 last_n 회차 당첨 번호 풀"""
     data = get_history(ltype) or FALLBACK_DATA.get(ltype, [])
     nums = []
     for row in data[:last_n]:
@@ -72,57 +80,74 @@ def _recent_pool(ltype: str, max_n: int, last_n: int = 3) -> list:
     return nums
 
 
-def _build_excluded(pool, fixed, pick, rounds) -> set:
-    """rounds회만큼 pick개씩 무작위 추출해 나온 번호를 '제외 집합'으로 반환.
-    - fixed(고정/행운) 번호는 추출 및 제외 대상에서 빼 항상 보존한다.
-    - 최종 추출에 필요한 개수(need)는 항상 후보로 남기도록 제외량을 제한한다."""
-    excluded = set()
-    base = [n for n in pool if n not in fixed]
-    need = pick - len(fixed)
-    for _ in range(max(rounds, 0)):
-        avail = [n for n in base if n not in excluded]
-        room = len(avail) - need        # 최종 픽에 need개는 남겨야 함
-        if room <= 0:
+# ── 인기 번호 회피 ────────────────────────────────
+def _popularity_weight(n: int) -> float:
+    """생일에 쓰이는 번호일수록 낮은 가중치 (월 1~12 < 일 13~31 < 32 이상)"""
+    if n == 7:
+        return 0.3
+    if n <= 12:
+        return 0.45
+    return 0.65 if n <= 31 else 1.0
+
+
+def _is_popular_pattern(nums: list, max_n: int) -> bool:
+    """많은 사람이 고르기 쉬운 모양: 3개 이상 연속, 등간격, 전부 생일 번호(31 이하)"""
+    gaps = [b - a for a, b in zip(nums, nums[1:])]
+    if any(a == b == 1 for a, b in zip(gaps, gaps[1:])) or len(set(gaps)) == 1:
+        return True
+    return max_n > 31 and nums[-1] <= 31
+
+
+# ── 추출 ──────────────────────────────────────────
+def _weighted_sample(population: list, weights: list, k: int) -> list:
+    pop, wts, chosen = list(population), list(weights), []
+    for _ in range(min(k, len(pop))):
+        i = random.choices(range(len(pop)), weights=wts)[0]
+        chosen.append(pop.pop(i))
+        wts.pop(i)
+    return chosen
+
+
+def _weights(candidates: list, modes: list, freq: dict, ohang_nums: set) -> list:
+    """방식별 가중치. 조합일 때는 한 방식이 압도하지 않도록 기여분을 평준화해 더한다."""
+    if modes == ["frequency"]:
+        return [freq.get(n, 0) + 0.001 for n in candidates]
+    if modes == ["unpopular"]:
+        return [_popularity_weight(n) for n in candidates]
+
+    active = [m for m in modes if m in ("frequency", "saju", "unpopular")]
+    if not active or modes == ["saju"]:
+        return [1.0] * len(candidates)
+
+    avg_freq = (sum(freq.values()) / len(freq)) or 0.02
+    weights = []
+    for n in candidates:
+        score = 0.0
+        if "frequency" in active:
+            score += max(-0.5, min(0.5, freq.get(n, avg_freq) / avg_freq - 1.0))
+        if "saju" in active:
+            score += 0.5 if n in ohang_nums else -0.1
+        if "unpopular" in active:
+            score += _popularity_weight(n) - 0.65
+        weights.append(math.sqrt(max(0.2, 1.0 + score / len(active))))
+    return weights
+
+
+def _draw(candidates: list, need: int, modes: list, freq: dict, ohang_nums: set, usage: Optional[Counter]) -> list:
+    """우선순위가 높은 묶음부터 가중 추출.
+    usage가 있으면 앞 세트에서 덜 쓴 번호가 먼저, 오행 단독이면 오늘의 오행 번호가 먼저다."""
+    groups: dict = {}
+    for n in candidates:
+        key = (usage[n] if usage is not None else 0,
+               0 if modes != ["saju"] or n in ohang_nums else 1)
+        groups.setdefault(key, []).append(n)
+
+    chosen: list = []
+    for key in sorted(groups):
+        if len(chosen) >= need:
             break
-        k = min(pick, room)
-        excluded.update(random.sample(avail, k))
-    return excluded
-
-
-def _odd_even_ratio(ltype: str) -> Optional[tuple]:
-    """전체 이력을 분석해 가장 빈번한 (홀수 개수, 짝수 개수) 비율 반환"""
-    rows = get_all_history(ltype) or FALLBACK_DATA.get(ltype, [])
-    if not rows:
-        return None
-    counter = Counter()
-    for row in rows:
-        nums = row["numbers"]
-        odd = sum(1 for n in nums if n % 2 == 1)
-        counter[(odd, len(nums) - odd)] += 1
-    top = counter.most_common(1)
-    return top[0][0] if top else None
-
-
-def _pick_by_ratio(candidates, fixed, need, ratio) -> list:
-    """목표 (홀수 개수, 짝수 개수) 비율에 최대한 맞춰 candidates에서 need개 선택
-    (fixed에 이미 포함된 번호의 홀짝 구성도 비율 계산에 반영)"""
-    target_odd, target_even = ratio
-    fixed_odd = sum(1 for n in fixed if n % 2 == 1)
-
-    need_odd  = max(0, min(need, target_odd - fixed_odd))
-    need_even = need - need_odd
-
-    odd_pool  = [n for n in candidates if n % 2 == 1]
-    even_pool = [n for n in candidates if n % 2 == 0]
-    n_odd  = min(need_odd, len(odd_pool))
-    n_even = min(need_even, len(even_pool))
-
-    chosen = random.sample(odd_pool, n_odd) + random.sample(even_pool, n_even)
-
-    shortfall = need - len(chosen)
-    if shortfall > 0:
-        remaining = [n for n in candidates if n not in chosen]
-        chosen += random.sample(remaining, shortfall)
+        group = groups[key]
+        chosen += _weighted_sample(group, _weights(group, modes, freq, ohang_nums), need - len(chosen))
     return chosen
 
 
@@ -136,307 +161,87 @@ def recommend_multi(
     fixed: Optional[list] = None,
     count: int = 1,
     target_date: Optional[date] = None,
+    excluded: Optional[list] = None,
+    spread: bool = False,
 ) -> list[dict]:
-    if not modes:
-        modes = ["random"]
+    chosen_modes = [m for m in MODES if m in (modes or [])]
+    if len(chosen_modes) > 1:
+        chosen_modes = [m for m in chosen_modes if m != "random"]
+    modes = chosen_modes or ["random"]
 
-    max_fixed = pick - 1
-    fixed = [f for f in (fixed or []) if 1 <= f <= max_n][:max_fixed]
-    if len(fixed) >= pick:
-        fixed = fixed[:pick - 1]
+    fixed = [n for n in dict.fromkeys(fixed or []) if 1 <= n <= max_n][:pick - 1]
+    excluded = [n for n in dict.fromkeys(excluded or []) if 1 <= n <= max_n and n not in fixed][:MAX_EXCLUDED]
+    pool = [n for n in range(1, max_n + 1) if n not in excluded]
 
     past_sets = _load_past_sets(ltype)
     freq = _calc_freq(ltype, max_n)
+    recent = set(_recent_pool(ltype, max_n)) if "lucky" in modes else set()
     today = target_date or date.today()
     ohang = _get_ohang(today)
-    ohang_groups = _ohang_groups(max_n)
-    recent = _recent_pool(ltype, max_n)
-    ratio = _odd_even_ratio(ltype)
-
-    # 제외 추출은 세트별이 아니라 한 번만 수행 — 모든 세트가 같은 제외 번호를 공유
-    exclude_rounds = 2 if "exclude2" in modes else (1 if "exclude1" in modes else 0)
-    excluded = _build_excluded(list(range(1, max_n + 1)), fixed, pick, exclude_rounds) if exclude_rounds else set()
+    ohang_nums = set(_ohang_groups(max_n)[ohang])
+    usage: Optional[Counter] = Counter() if spread and count > 1 else None
 
     results = []
     for _ in range(count):
-        if len(modes) == 1:
-            mode = modes[0]
-            r = _pick_one(max_n, pick, bonus_count, mode,
-                          fixed, past_sets, freq, ohang, ohang_groups, recent, ratio, today, excluded)
-            r["mode"] = mode
-        else:
-            r = _pick_combined(max_n, pick, bonus_count, modes,
-                               fixed, past_sets, freq, ohang, ohang_groups, recent, ratio, today, excluded)
-            r["mode"] = "+".join(modes)
-        results.append(r)
+        lucky = None
+        options = [n for n in recent if n in pool and n not in fixed]
+        if options and (modes == ["lucky"] or random.random() < LUCKY_COMBINED_PROB):
+            if usage is not None:
+                least = min(usage[n] for n in options)
+                options = [n for n in options if usage[n] == least]
+            lucky = random.choice(options)
+
+        base = fixed + ([lucky] if lucky else [])
+        candidates = [n for n in pool if n not in base]
+        for attempt in range(1000):
+            nums = sorted(base + _draw(candidates, pick - len(base), modes, freq, ohang_nums, usage))
+            if frozenset(nums) in past_sets:
+                continue
+            # 고정 번호 때문에 피할 수 없는 경우가 있어 일정 횟수까지만 다시 뽑는다
+            if "unpopular" in modes and attempt < 200 and _is_popular_pattern(nums, max_n):
+                continue
+            break
+
+        if usage is not None:
+            usage.update(nums)
+        rest = [n for n in pool if n not in nums]
+        results.append({
+            "numbers": nums,
+            "bonus": sorted(random.sample(rest, bonus_count)),
+            "mode": "+".join(modes),
+            "reason": _build_reason(nums, modes, fixed, excluded, lucky, freq, ohang, ohang_nums, today, usage is not None),
+        })
     return results
 
 
-def _combined_weights(candidates, modes, freq, ohang, ohang_groups, ratio=None) -> list:
-    """각 방식의 가중치를 합산해 통합 점수 산출.
-    각 모드 기여분을 정규화 후 더하는 방식 — 특정 모드가 압도하지 않도록 밸런스 조정.
-    (lucky는 가중치가 아니라 확률적 포함 방식이므로 여기서는 다루지 않음)"""
-    import math
-
-    avg_freq = (sum(freq.values()) / len(freq)) if freq else 0.02
-    ohang_nums = set(ohang_groups.get(ohang, [])) if ohang else set()
-
-    odd_bias = even_bias = 0.0
-    if "oddeven" in modes and ratio:
-        target_odd, target_even = ratio
-        total = (target_odd + target_even) or 1
-        odd_bias  = (target_odd  / total - 0.5) * 0.6   # ±0.3 범위
-        even_bias = (target_even / total - 0.5) * 0.6
-
-    # random/lucky/exclude* 는 가중치 점수에 기여하지 않으므로 평준화 분모에서 제외
-    active = [m for m in modes if m not in ("random", "lucky", "exclude1", "exclude2")]
-    n_active = max(len(active), 1)
-
-    weights = []
-    for n in candidates:
-        score = 0.0
-        if "frequency" in modes and freq:
-            # 평균 빈도 대비 상대 비율 → −0.5 ~ +0.5 범위 정규화
-            f = freq.get(n, avg_freq)
-            score += max(-0.5, min(0.5, (f / avg_freq) - 1.0))
-        if "saju" in modes:
-            score += 0.5 if n in ohang_nums else -0.1
-        if "oddeven" in modes and ratio:
-            score += odd_bias if n % 2 == 1 else even_bias
-        # 각 모드 수만큼 나눠 영향 평준화, 최솟값 0.2 보장
-        w = max(0.2, 1.0 + score / n_active)
-        weights.append(math.sqrt(w))   # sqrt 압축으로 극단값 완화
-    return weights
+def _join(nums) -> str:
+    return ", ".join(str(n) for n in sorted(nums))
 
 
-def _pick_combined(max_n, pick, bonus_count, modes,
-                   fixed, past_sets, freq, ohang, ohang_groups, recent, ratio, today,
-                   excluded=None) -> dict:
-    pool = list(range(1, max_n + 1))
-    excluded = excluded or set()
-    retries = 0
-
-    # lucky가 조합에 포함된 경우: LUCKY_COMBINED_PROB 확률로만 포함 (안 나와도 됨)
-    # lucky가 없는 조합: 기존처럼 RECENT_NUM_PROB 확률로 1개만 간헐적으로 포함
-    # (제외 추출 번호는 행운 번호 후보에서도 빼서 제외 일관성 유지)
-    lucky_num = None
-    if "lucky" in modes:
-        if recent and random.random() < LUCKY_COMBINED_PROB:
-            cand_lucky = [n for n in set(recent) if n not in fixed and n not in excluded]
-            if cand_lucky and len(fixed) < pick:
-                lucky_num = random.choice(cand_lucky)
-    elif recent and random.random() < RECENT_NUM_PROB:
-        cand_lucky = [n for n in set(recent) if n not in fixed and n not in excluded]
-        if cand_lucky and len(fixed) < pick - 1:
-            lucky_num = random.choice(cand_lucky)
-
-    effective_fixed = list(fixed)
-    if lucky_num and lucky_num not in effective_fixed:
-        effective_fixed.append(lucky_num)
-
-    while True:
-        need = pick - len(effective_fixed)
-        candidates = [n for n in pool if n not in effective_fixed and n not in excluded]
-        weights = _combined_weights(candidates, modes, freq, ohang, ohang_groups, ratio)
-        chosen = _weighted_sample(candidates, weights, need)
-        nums = sorted(effective_fixed + chosen)
-        retries += 1
-        if frozenset(nums) not in past_sets:
-            break
-        if retries > 1000:
-            break
-
-    remaining = [n for n in pool if n not in nums]
-    bonus = sorted(random.sample(remaining, bonus_count))
-    reason = _build_combined_reason(nums, modes, fixed, lucky_num,
-                                    ohang, freq, ohang_groups, ratio, retries - 1, max_n, today, excluded)
-    return {"numbers": nums, "bonus": bonus, "reason": reason}
-
-
-def _build_combined_reason(nums, modes, fixed, lucky_num, ohang, freq,
-                            ohang_groups, ratio, retries, max_n, today, excluded=None) -> list:
+def _build_reason(nums, modes, fixed, excluded, lucky, freq, ohang, ohang_nums, today, spread) -> list:
     reasons = []
-    if fixed:
-        reasons.append(f"고정 번호 {fixed} 포함")
-
-    if "exclude1" in modes or "exclude2" in modes:
-        rounds = 2 if "exclude2" in modes else 1
-        reasons.append(f"🚫 제외 추출 기여 — 무작위 {rounds}회 추출 번호를 후보에서 제외 후 구성")
-        if excluded:
-            reasons.append(f"제외된 번호: {sorted(excluded)}")
-
+    if "random" in modes:
+        reasons.append("조건 없이 무작위로 뽑았어요")
+    if "frequency" in modes:
+        top = set(sorted(freq, key=lambda n: -freq[n])[:10])
+        hot = [n for n in nums if n in top]
+        reasons.append(f"많이 나온 번호 상위 10개 중: {_join(hot)}" if hot
+                       else "많이 나온 번호에 가중치를 줬지만 이번엔 상위 10개가 없어요")
+    if "saju" in modes:
+        hit = [n for n in nums if n in ohang_nums]
+        reasons.append(f"오늘 일진 {_lunar_cheongan(today)}일 → 오행 {_OHANG_KO[ohang]}"
+                       + (f", 해당 번호: {_join(hit)}" if hit else ""))
     if "lucky" in modes:
-        if lucky_num:
-            reasons.append(f"🍀 행운 번호 {lucky_num}번 포함 — 최근 3회차 출현 번호 중 1개 (약 35% 확률)")
-        else:
-            reasons.append("🍀 행운 번호 — 이번 조합엔 미포함 (다른 방식으로 균형 구성)")
-    elif lucky_num:
-        reasons.append(f"이전 회차 당첨 번호 {lucky_num} 포함 (행운 적용)")
-
-    if "frequency" in modes and freq:
-        top_nums = {n for n, _ in sorted(freq.items(), key=lambda x: -x[1])[:10]}
-        hot = [n for n in nums if n in top_nums]
-        if hot:
-            pcts_str = ", ".join(f"{n}번({round(freq[n]*100,1)}%)" for n in hot)
-            reasons.append(f"고빈도 기여: {pcts_str}")
-
-    if "saju" in modes and ohang:
-        ohang_ko = _OHANG_KO.get(ohang, ohang)
-        cg = _lunar_cheongan(today)
-        ohang_nums = [n for n in nums if n in ohang_groups.get(ohang, [])]
-        reasons.append(f"오행 기여 — 오늘 일진: {cg}일 → {ohang_ko}")
-        if ohang_nums:
-            reasons.append(f"오행 해당 번호: {ohang_nums}")
-
-    if "oddeven" in modes and ratio:
-        odd_n  = sum(1 for n in nums if n % 2 == 1)
-        even_n = len(nums) - odd_n
-        reasons.append(f"⚖️ 홀짝 비율 기여 — 전체 이력 분석 결과 홀 {ratio[0]} : 짝 {ratio[1]} 비율이 가장 빈번 (이번 조합 — 홀 {odd_n} : 짝 {even_n})")
-
-    if "random" in modes and len(modes) > 1:
-        reasons.append("랜덤 가중치 포함")
-    elif "random" in modes:
-        reasons.append("순수 무작위 추출")
-
-    if retries > 0:
-        reasons.append(f"과거 당첨 조합 {retries}회 제외 후 선택")
-    return reasons
-
-
-def _pick_one(max_n, pick, bonus_count, mode,
-              fixed, past_sets, freq, ohang, ohang_groups, recent, ratio, today,
-              excluded=None) -> dict:
-    pool = list(range(1, max_n + 1))
-    excluded = excluded or set()
-    retries = 0
-
-    # lucky 모드: 최근 3회차 출현 번호 중 1개를 100% 보장 포함 (그 이상은 가중치 적용 안 함)
-    # 그 외 모드: 40% 확률로 1개만 간헐적으로 포함
-    # (제외 추출 번호는 행운 번호 후보에서도 빼서 제외 일관성 유지)
-    lucky_num = None
-    if mode == "lucky":
-        if recent:
-            cand_lucky = [n for n in set(recent) if n not in fixed and n not in excluded]
-            if cand_lucky and len(fixed) < pick:
-                lucky_num = random.choice(cand_lucky)
-    elif recent and random.random() < RECENT_NUM_PROB:
-        cand_lucky = [n for n in set(recent) if n not in fixed and n not in excluded]
-        if cand_lucky and len(fixed) < pick - 1:
-            lucky_num = random.choice(cand_lucky)
-
-    effective_fixed = list(fixed)
-    if lucky_num and lucky_num not in effective_fixed:
-        effective_fixed.append(lucky_num)
-
-    while True:
-        nums = _sample(pool, pick, effective_fixed, mode, freq, ohang, ohang_groups, max_n, ratio, excluded)
-        retries += 1
-        if frozenset(nums) not in past_sets:
-            break
-        if retries > 1000:
-            break
-
-    remaining = [n for n in pool if n not in nums]
-    bonus = sorted(random.sample(remaining, bonus_count))
-    reason = _build_reason(nums, mode, fixed, lucky_num, ohang, freq, ratio, retries - 1, max_n, today, excluded)
-    return {"numbers": nums, "bonus": bonus, "reason": reason}
-
-
-def _sample(pool, pick, fixed, mode, freq, ohang, ohang_groups, max_n, ratio=None, excluded=None) -> list:
-    excluded = excluded or set()
-    need = pick - len(fixed)
-    candidates = [n for n in pool if n not in fixed and n not in excluded]
-
-    if mode == "frequency" and freq:
-        weights = [freq.get(n, 0) + 0.001 for n in candidates]
-        chosen = _weighted_sample(candidates, weights, need)
-
-    elif mode == "saju" and ohang and ohang_groups:
-        primary = [n for n in ohang_groups.get(ohang, []) if n not in fixed and n not in excluded]
-        secondary = [n for n in candidates if n not in primary]
-        n_primary = min(len(primary), need)
-        chosen = random.sample(primary, n_primary)
-        if n_primary < need:
-            chosen += random.sample(secondary, need - n_primary)
-
-    elif mode == "oddeven" and ratio:
-        chosen = _pick_by_ratio(candidates, fixed, need, ratio)
-
-    else:
-        # random / lucky(행운 번호 1개는 이미 fixed에 보장 포함됨) — 나머지는 순수 무작위
-        chosen = random.sample(candidates, need)
-
-    return sorted(fixed + chosen)
-
-
-def _weighted_sample(population, weights, k) -> list:
-    chosen, pop, wts = [], list(population), list(weights)
-    for _ in range(k):
-        total = sum(wts)
-        r, cumul = random.uniform(0, total), 0
-        for i, w in enumerate(wts):
-            cumul += w
-            if r <= cumul:
-                chosen.append(pop.pop(i))
-                wts.pop(i)
-                break
-    return chosen
-
-
-def _build_reason(nums, mode, fixed, lucky_num, ohang, freq, ratio, retries, max_n, today, excluded=None) -> list:
-    reasons = []
-
+        reasons.append(f"행운 번호 {lucky}: 최근 3회 당첨 번호 중 하나예요" if lucky
+                       else "이번 세트에는 행운 번호가 들어가지 않았어요")
+    if "unpopular" in modes:
+        high = [n for n in nums if n > 31]
+        reasons.append("생일에 많이 쓰는 번호와 연속 번호를 덜 뽑았어요"
+                       + (f". 32 이상: {_join(high)}" if high else ""))
     if fixed:
-        reasons.append(f"고정 번호 {fixed} 포함")
-
-    if mode == "lucky":
-        if lucky_num:
-            reasons.append(f"🍀 행운 번호 {lucky_num}번 포함 — 최근 3회차 출현 번호 중 1개만 선택")
-            reasons.append("나머지 번호는 순수 무작위 추출")
-        else:
-            reasons.append("최근 회차 데이터가 없어 전체 무작위로 추출")
-
-    else:
-        if lucky_num:
-            reasons.append(f"이전 회차 당첨 번호 {lucky_num} 포함 (행운 적용)")
-
-        if mode == "frequency" and freq:
-            top_nums = {n for n, _ in sorted(freq.items(), key=lambda x: -x[1])[:10]}
-            hot = [n for n in nums if n in top_nums]
-            if hot:
-                pcts_str = ", ".join(f"{n}번({round(freq[n]*100,1)}%)" for n in hot)
-                reasons.append(f"고빈도 번호: {pcts_str}")
-            cold = sorted(nums, key=lambda n: freq.get(n, 0))[:2]
-            reasons.append(f"저빈도 균형 번호: {cold}")
-
-        elif mode == "saju" and ohang:
-            ohang_ko = _OHANG_KO.get(ohang, ohang)
-            cg = _lunar_cheongan(today)
-            ohang_nums = [n for n in nums if n in _ohang_groups(max_n).get(ohang, [])]
-            reasons.append(f"오늘 일진: {cg}일 → 오행 {ohang_ko}")
-            if ohang_nums:
-                reasons.append(f"오행 해당 번호: {ohang_nums}")
-
-        elif mode == "oddeven":
-            if ratio:
-                odd_n  = sum(1 for n in nums if n % 2 == 1)
-                even_n = len(nums) - odd_n
-                reasons.append(f"⚖️ 전체 이력 분석 — 홀수 {ratio[0]}개 : 짝수 {ratio[1]}개 비율이 가장 빈번")
-                reasons.append(f"이 비율 기준으로 구성 (이번 조합 — 홀 {odd_n}개 : 짝 {even_n}개)")
-            else:
-                reasons.append("최근 회차 데이터가 없어 무작위로 추출")
-
-        elif mode in ("exclude1", "exclude2"):
-            rounds = 2 if mode == "exclude2" else 1
-            reasons.append(f"🚫 제외 추출 — 무작위로 {rounds}회 추출한 번호를 후보에서 제외 후 최종 추출")
-            if excluded:
-                reasons.append(f"제외된 번호: {sorted(excluded)}")
-            reasons.append("제외 후 남은 번호 중 무작위 추출")
-
-        else:
-            reasons.append("순수 무작위 추출")
-
-    if retries > 0:
-        reasons.append(f"과거 당첨 조합 {retries}회 제외 후 선택")
-
+        reasons.append(f"꼭 넣을 번호: {_join(fixed)}")
+    if excluded:
+        reasons.append(f"뺀 번호: {_join(excluded)}")
+    if spread:
+        reasons.append("다른 세트와 되도록 겹치지 않게 골랐어요")
     return reasons

@@ -31,19 +31,24 @@ def api_generate(ltype, count):
     lot = LOTTERIES[ltype]
     count = min(max(count, 1), 10)
 
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        body = {}
     modes = body.get("modes", ["random"])
     if not isinstance(modes, list) or not modes:
         modes = ["random"]
 
-    fixed = []
-    for v in body.get("fixed", []):
-        try:
-            n = int(v)
+    def numbers(key):
+        values = body.get(key)
+        out = []
+        for v in values if isinstance(values, list) else []:
+            try:
+                n = int(v)
+            except (ValueError, TypeError):
+                continue
             if 1 <= n <= lot["max"]:
-                fixed.append(n)
-        except (ValueError, TypeError):
-            pass
+                out.append(n)
+        return out
 
     results = recommend_multi(
         ltype=ltype,
@@ -51,7 +56,9 @@ def api_generate(ltype, count):
         pick=lot["pick"],
         bonus_count=lot["bonus"],
         modes=modes,
-        fixed=fixed,
+        fixed=numbers("fixed"),
+        excluded=numbers("excluded"),
+        spread=body.get("spread") is True,
         count=count,
         target_date=date.today(),
     )

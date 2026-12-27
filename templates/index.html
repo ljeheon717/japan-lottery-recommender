@@ -31,6 +31,7 @@
           <button class="count-btn" data-count="5">5</button>
           <button class="count-btn" data-count="10">10</button>
         </div>
+        <button id="spread-btn" class="mode-btn spread" hidden><i aria-hidden="true">✓</i><span><b>세트끼리 안 겹치게</b><small>번호를 여러 세트에 고르게 나눠요</small></span></button>
       </section>
 
       <details class="option">
@@ -44,6 +45,13 @@
         <p class="hint" id="fixed-hint"></p>
         <div id="fixed-grid" class="grid"></div>
         <button id="fixed-clear" class="text-btn">모두 지우기</button>
+      </details>
+
+      <details class="option">
+        <summary><span>빼고 싶은 번호</span><em id="excluded-summary"></em></summary>
+        <p class="hint" id="excluded-hint"></p>
+        <div id="excluded-grid" class="grid"></div>
+        <button id="excluded-clear" class="text-btn">모두 지우기</button>
       </details>
 
       <div id="generate-result" aria-live="polite"></div>

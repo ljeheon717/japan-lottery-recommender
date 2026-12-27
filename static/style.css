@@ -36,6 +36,8 @@ h2 { font-size: 1rem; margin-bottom: 10px; }
 .count-btn { height: 48px; border-radius: 12px; background: var(--panel); font-weight: 700; font-size: 1.1rem; }
 .count-btn[aria-pressed="true"] { background: var(--gold); color: var(--ink); }
 
+.spread { width: 100%; background: var(--panel); margin-bottom: 16px; }
+
 .option { background: var(--panel); border-radius: 12px; margin-bottom: 10px; padding: 0 16px; }
 .option[open] { padding-bottom: 16px; }
 .option summary {
