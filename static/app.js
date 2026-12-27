@@ -8,13 +8,12 @@ const MODES = [
   ['random',    '랜덤',        '아무 조건 없이 뽑아요'],
   ['frequency', '자주 나온 번호', '지금까지 많이 나온 번호를 더 잘 뽑아요'],
   ['saju',      '오행',        '오늘 일진에 맞는 번호대를 우선해요'],
-  ['lucky',     '행운 번호',    '최근 3회 당첨 번호 중 하나를 섞어요'],
-  ['oddeven',   '홀짝 비율',    '가장 흔했던 홀짝 비율에 맞춰요'],
-  ['exclude1',  '1번 걸러내기', '먼저 한 번 뽑은 번호를 빼고 다시 뽑아요'],
-  ['exclude2',  '2번 걸러내기', '먼저 두 번 뽑은 번호를 빼고 다시 뽑아요'],
+  ['lucky',     '행운 번호',    '최근 3회 당첨 번호 중 하나를 섞어요. 다른 방식과 함께 고르면 가끔 들어가요'],
+  ['unpopular', '남들이 덜 고르는 번호', '생일 번호와 연속 번호를 피해요. 당첨 시 나눌 사람이 적을 수 있어요'],
 ];
 const HIST_KEY = 'lotteryHistory';   // 기존 저장 이력과 호환
 const PREF_KEY = 'lotteryPrefs';
+const MAX_EXCLUDED = 10;             // recommender.py와 같은 값
 
 const $  = id => document.getElementById(id);
 const $$ = sel => document.querySelectorAll(sel);
@@ -33,11 +32,13 @@ let count = [1, 3, 5, 10].includes(prefs.count) ? prefs.count : 1;
 let modes = new Set((Array.isArray(prefs.modes) ? prefs.modes : []).filter(m => MODES.some(x => x[0] === m)));
 if (!modes.size) modes.add('random');
 let tab = 'generate';
+let spread = prefs.spread === true;
 const fixed = new Set();
+const excluded = new Set();
 const mine  = new Set();
 const drawCache = {};
 const winCache  = {};
-const savePrefs = () => writeStore(PREF_KEY, { type, count, modes: [...modes], listView });
+const savePrefs = () => writeStore(PREF_KEY, { type, count, modes: [...modes], spread, listView });
 
 // ── 공통 ──────────────────────────────────────────
 let toastTimer;
@@ -94,13 +95,13 @@ async function showDraw() {
 }
 
 // ── 숫자판 ────────────────────────────────────────
-function buildGrid(el, set, limit, onChange) {
+function buildGrid(el, set, limit, onChange, blocked = new Set()) {
   el.innerHTML = Array.from({ length: LOTTO[type].max }, (_, i) =>
     `<button class="num-btn" data-n="${i + 1}">${i + 1}</button>`).join('');
   const paint = () => el.querySelectorAll('.num-btn').forEach(b => {
     const on = set.has(+b.dataset.n);
     press(b, on);
-    b.disabled = !on && set.size >= limit;
+    b.disabled = !on && (set.size >= limit || blocked.has(+b.dataset.n));
   });
   el.onclick = e => {
     const b = e.target.closest('.num-btn');
@@ -110,12 +111,18 @@ function buildGrid(el, set, limit, onChange) {
     paint(); onChange();
   };
   paint(); onChange();
+  return paint;
 }
 const sorted = set => [...set].sort((a, b) => a - b);
 
-function updateFixed() {
-  $('fixed-summary').textContent = fixed.size ? sorted(fixed).join(', ') : '없음';
-  $('fixed-clear').hidden = !fixed.size;
+let paintFixed, paintExcluded;
+function updatePicks() {
+  for (const [id, set] of [['fixed', fixed], ['excluded', excluded]]) {
+    $(`${id}-summary`).textContent = set.size ? sorted(set).join(', ') : '없음';
+    $(`${id}-clear`).hidden = !set.size;
+  }
+  // 한쪽에서 고른 번호는 다른 쪽에서 고를 수 없게
+  paintFixed?.(); paintExcluded?.();
 }
 function updateMine() {
   const need = LOTTO[type].pick;
@@ -125,10 +132,14 @@ function updateMine() {
 function buildGrids() {
   const max = LOTTO[type].pick - 1;
   $('fixed-hint').textContent = `최대 ${max}개까지 고를 수 있어요. 고른 번호는 모든 세트에 들어가요.`;
-  buildGrid($('fixed-grid'), fixed, max, updateFixed);
+  $('excluded-hint').textContent = `최대 ${MAX_EXCLUDED}개까지 고를 수 있어요. 고른 번호는 어느 세트에도 나오지 않아요.`;
+  paintFixed = paintExcluded = null;
+  paintFixed = buildGrid($('fixed-grid'), fixed, max, updatePicks, excluded);
+  paintExcluded = buildGrid($('excluded-grid'), excluded, MAX_EXCLUDED, updatePicks, fixed);
   buildGrid($('hist-grid'), mine, LOTTO[type].pick, updateMine);
 }
-$('fixed-clear').onclick = () => { fixed.clear(); buildGrids(); };
+$('fixed-clear').onclick = () => { fixed.clear(); updatePicks(); };
+$('excluded-clear').onclick = () => { excluded.clear(); updatePicks(); };
 $('hist-round-input').oninput = updateMine;
 
 // ── 종류 · 탭 · 세트 수 ───────────────────────────
@@ -136,7 +147,7 @@ function paintType() { $$('.type-btn').forEach(b => press(b, b.dataset.type === 
 $$('.type-btn').forEach(btn => btn.onclick = () => {
   if (btn.dataset.type === type) return;
   type = btn.dataset.type;
-  fixed.clear(); mine.clear();
+  fixed.clear(); excluded.clear(); mine.clear();
   $('generate-result').innerHTML = '';
   savePrefs(); paintType(); buildGrids(); showDraw(); openTab(tab);
 });
@@ -153,24 +164,25 @@ $$('.tab').forEach(btn => btn.onclick = () => { openTab(btn.dataset.tab); window
 function paintCount() {
   $$('.count-btn').forEach(b => press(b, +b.dataset.count === count));
   $('generate-btn').textContent = `${count}세트 뽑기`;
+  $('spread-btn').hidden = count === 1;
+  press($('spread-btn'), spread);
 }
+$('spread-btn').onclick = () => { spread = !spread; savePrefs(); paintCount(); };
 $$('.count-btn').forEach(btn => btn.onclick = () => { count = +btn.dataset.count; savePrefs(); paintCount(); });
 
 // ── 뽑는 방식 ─────────────────────────────────────
 $('mode-list').innerHTML = MODES.map(([id, name, desc]) =>
   `<button class="mode-btn" data-mode="${id}"><i aria-hidden="true">✓</i><span><b>${name}</b><small>${desc}</small></span></button>`).join('');
 function paintModes() {
-  $$('.mode-btn').forEach(b => press(b, modes.has(b.dataset.mode)));
+  $$('#mode-list .mode-btn').forEach(b => press(b, modes.has(b.dataset.mode)));
   $('mode-summary').textContent = MODES.filter(m => modes.has(m[0])).map(m => m[1]).join(' + ');
 }
-$$('.mode-btn').forEach(btn => btn.onclick = () => {
+$$('#mode-list .mode-btn').forEach(btn => btn.onclick = () => {
   const m = btn.dataset.mode;
   if (m === 'random') modes = new Set(['random']);
   else if (modes.has(m)) modes.delete(m);
   else {
     modes.delete('random');
-    if (m === 'exclude1') modes.delete('exclude2');   // 둘은 동시에 적용되지 않음
-    if (m === 'exclude2') modes.delete('exclude1');
     modes.add(m);
   }
   if (!modes.size) modes.add('random');
@@ -200,7 +212,7 @@ $('generate-btn').onclick = async () => {
     const data = await api(`/api/generate/${t}/${count}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modes: [...modes], fixed: sorted(fixed) }),
+      body: JSON.stringify({ modes: [...modes], fixed: sorted(fixed), excluded: sorted(excluded), spread }),
     });
     if (t !== type) return;
     renderSets(el, t, data.results, validDraw(data.draw));
