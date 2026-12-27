@@ -58,6 +58,13 @@ def api_generate(ltype, count):
     return jsonify({"results": results, "draw": get_next_draw(ltype)})
 
 
+@app.route("/api/draw/<ltype>")
+def api_draw(ltype):
+    if ltype not in LOTTERIES:
+        return jsonify({"error": "Unknown lottery type"}), 400
+    return jsonify({"draw": get_next_draw(ltype)})
+
+
 @app.route("/api/results/<ltype>")
 def api_results(ltype):
     if ltype not in LOTTERIES:
